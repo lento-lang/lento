@@ -503,9 +503,15 @@ pub enum CheckedAst {
         ty: Type,
         info: LineInfo,
     },
+    /// A registered native selected during type checking.
+    NativeFunction {
+        name: String,
+        target: NativeTarget,
+        ty: Type,
+        info: LineInfo,
+    },
     /// A function call is an invocation of an expression with a specific argument.
     FunctionCall {
-        target: Option<NativeTarget>,
         /// Expression body of the function (identifier, lambda, etc.)
         expr: Box<CheckedAst>,
         /// The argument to the function call
@@ -571,7 +577,7 @@ impl GetType for CheckedAst {
             CheckedAst::List { ty, .. } => ty,
             CheckedAst::Record { ty, .. } => ty,
             CheckedAst::FieldAccess { ty, .. } => ty,
-            CheckedAst::Identifier { ty, .. } => ty,
+            CheckedAst::NativeFunction { ty, .. } | CheckedAst::Identifier { ty, .. } => ty,
             CheckedAst::FunctionCall { ret_ty, .. } => ret_ty,
             CheckedAst::Lambda { ty, .. } => ty,
             CheckedAst::Let { .. } => &std_types::UNIT,
@@ -617,7 +623,7 @@ impl CheckedAst {
             CheckedAst::List { info, .. } => info,
             CheckedAst::Record { info, .. } => info,
             CheckedAst::FieldAccess { info, .. } => info,
-            CheckedAst::Identifier { info, .. } => info,
+            CheckedAst::NativeFunction { info, .. } | CheckedAst::Identifier { info, .. } => info,
             CheckedAst::FunctionCall { info, .. } => info,
             CheckedAst::Lambda { info, .. } => info,
             CheckedAst::Let { info, .. } => info,
@@ -670,7 +676,8 @@ impl CheckedAst {
                 record.specialize(judgements, changed);
                 *ty = ty.specialize(judgements, changed);
             }
-            CheckedAst::Identifier { name: _, ty, .. } => {
+            CheckedAst::NativeFunction { name: _, ty, .. }
+            | CheckedAst::Identifier { name: _, ty, .. } => {
                 *ty = ty.specialize(judgements, changed);
             }
             CheckedAst::FunctionCall {
@@ -778,7 +785,9 @@ impl CheckedAst {
                 field,
                 ..
             } => format!("({}.{})", record.print_expr(), field),
-            CheckedAst::Identifier { name, .. } => name.clone(),
+            CheckedAst::NativeFunction { name, .. } | CheckedAst::Identifier { name, .. } => {
+                name.clone()
+            }
             CheckedAst::FunctionCall {
                 expr: function,
                 arg,
@@ -917,7 +926,7 @@ impl CheckedAst {
             } => {
                 format!("{}.{}", e.pretty_print(), f)
             }
-            Self::Identifier { name, .. } => name.clone(),
+            Self::NativeFunction { name, .. } | Self::Identifier { name, .. } => name.clone(),
             Self::FunctionCall {
                 expr: function,
                 arg,

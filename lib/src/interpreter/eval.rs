@@ -38,19 +38,16 @@ pub fn eval_exprs(exprs: &[CheckedAst], env: &mut Environment) -> InterpretResul
 /// Interpret a type-checked AST node
 pub fn eval_expr(ast: &CheckedAst, env: &mut Environment) -> InterpretResult {
     let result = match ast {
-        CheckedAst::FunctionCall {
-            target: Some(target),
-            arg,
-            info,
-            ..
+        CheckedAst::NativeFunction {
+            target, name, info, ..
         } => {
-            let handler = env.native_handler(*target).ok_or_else(|| {
+            let native = env.lookup_native(*target).ok_or_else(|| {
                 RuntimeError::new(
-                    format!("Missing resolved native target for {}", ast.print_expr()),
+                    format!("Missing resolved native target for {name}"),
                     info.clone(),
                 )
             })?;
-            handler(&mut vec![eval_expr(arg, env)?], info)?
+            Value::Function(Box::new(Function::Native(native.clone())))
         }
         CheckedAst::FunctionCall {
             expr: function,
@@ -138,7 +135,7 @@ fn eval_call(
     env: &mut Environment,
     info: &LineInfo,
 ) -> InterpretResult {
-    // First try to unwrap any native function call
+    // Multi-parameter natives still require collecting their curried arguments.
     if let Some((native, args)) = unwrap_native_call(function, vec![arg], env) {
         // We only allow fully-applied native functions
         if args.len() != native.params.len() {
@@ -182,8 +179,18 @@ fn eval_call(
             closure.add_value(Str::String(name.clone()), arg.clone(), info)?;
             eval_expr(body, &mut closure)
         }
-        Function::Native { .. } => {
-            unreachable!("Native functions must not reach this!!!");
+        Function::Native(native) => {
+            if native.params.len() != 1 {
+                return Err(RuntimeError::new(
+                    format!(
+                        "Expected {} arguments for {}",
+                        native.params.len(),
+                        native.name
+                    ),
+                    info.clone(),
+                ));
+            }
+            (native.handler)(&mut vec![eval_expr(arg, env)?], info)
         }
     }
 }
@@ -204,15 +211,10 @@ fn unwrap_native_call<'a, 'b>(
 ) -> Option<(&'a NativeFunction, Vec<&'b CheckedAst>)> {
     match expr {
         CheckedAst::Identifier { name, .. } => match env.lookup_function(name) {
-            Some(Function::Native(native)) => Some((native, args)),
+            Some(Function::Native(native)) if native.params.len() > 1 => Some((native, args)),
             _ => None,
         },
-        CheckedAst::FunctionCall {
-            target: None,
-            expr,
-            arg,
-            ..
-        } => {
+        CheckedAst::FunctionCall { expr, arg, .. } => {
             // This argument will be applied before the other arguments
             args.insert(0, arg);
             // Recurse until we find a native function (if any)

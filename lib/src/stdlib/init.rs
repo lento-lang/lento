@@ -368,11 +368,9 @@ mod tests {
                 init.init_parser(&mut parser);
                 let call = checker.check_expr(&parser.parse_one().unwrap()).unwrap();
                 assert!(matches!(
-                    call,
-                    CheckedAst::FunctionCall {
-                        target: Some(_),
-                        ..
-                    }
+                    &call,
+                    CheckedAst::FunctionCall { expr, .. } if matches!(expr.as_ref(), CheckedAst::NativeFunction { .. })
+
                 ));
                 let mut without_target = global_env();
                 without_target
@@ -403,8 +401,23 @@ mod tests {
         };
         assert!(matches!(
             exprs.last(),
-            Some(CheckedAst::FunctionCall { target: None, .. })
+            Some(CheckedAst::FunctionCall { expr, .. }) if matches!(expr.as_ref(), CheckedAst::Identifier { .. })
         ));
         assert_eq!(eval_expr(&block, &mut env).unwrap().pretty_print(), "42");
+    }
+    #[test]
+    fn returned_native_is_callable() {
+        let init = stdlib();
+        let mut checker = TypeChecker::default();
+        init.init_type_checker(&mut checker);
+        let mut env = global_env();
+        init.init_environment(&mut env);
+        let mut parser = from_str("dbg(typeof)(42)");
+        init.init_parser(&mut parser);
+        let call = checker.check_expr(&parser.parse_one().unwrap()).unwrap();
+        assert_eq!(
+            eval_expr(&call, &mut env).unwrap(),
+            Value::Type(std_types::UINT8)
+        );
     }
 }

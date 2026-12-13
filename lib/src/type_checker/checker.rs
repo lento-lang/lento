@@ -87,6 +87,23 @@ struct FunctionVariant {
     target: Option<NativeTarget>,
 }
 
+impl FunctionVariant {
+    fn reference(&self, name: &str, info: &LineInfo) -> CheckedAst {
+        let name = name.to_owned();
+        let info = info.clone();
+        let ty = Type::Function(Box::new(self.ty.clone()));
+        match self.target {
+            Some(target) => CheckedAst::NativeFunction {
+                name,
+                ty,
+                target,
+                info,
+            },
+            None => CheckedAst::Identifier { name, ty, info },
+        }
+    }
+}
+
 /// The type environment contains all the types and functions in the program.
 /// It is used to check the types of expressions and functions.
 #[derive(Debug, Default, Clone)]
@@ -356,7 +373,6 @@ impl TypeChecker<'_> {
         &self,
         expr: CheckedAst,
         fn_ty: FunctionType,
-        target: Option<NativeTarget>,
         arg: CheckedAst,
         tr: TypeJudgeResult,
         info: &LineInfo,
@@ -373,17 +389,13 @@ impl TypeChecker<'_> {
         }
 
         let ret_ty = specialized_fn_ty.return_type.clone();
-        let expr = match expr {
-            CheckedAst::Identifier { name, info, .. } => CheckedAst::Identifier {
-                name,
-                ty: Type::Function(Box::new(specialized_fn_ty)),
-                info,
-            },
-            expr => expr,
-        };
+        let mut expr = expr;
+        if let CheckedAst::Identifier { ty, .. } | CheckedAst::NativeFunction { ty, .. } = &mut expr
+        {
+            *ty = Type::Function(Box::new(specialized_fn_ty));
+        }
 
         CheckedAst::FunctionCall {
-            target,
             ret_ty,
             expr: Box::new(expr),
             arg: Box::new(arg),
@@ -1015,12 +1027,7 @@ impl TypeChecker<'_> {
             // This is a very temporary solution...
             Some(IdentifierType::Function(variants)) => {
                 if variants.len() == 1 {
-                    let variant = &variants[0];
-                    CheckedAst::Identifier {
-                        name: name.to_string(),
-                        ty: Type::Function(Box::new(variant.ty.clone())),
-                        info: info.clone(),
-                    }
+                    variants[0].reference(name, info)
                 } else if variants.is_empty() {
                     return Err(TypeError::new(
                         format!("Function {} has no variants", name.yellow()),
@@ -1140,13 +1147,9 @@ impl TypeChecker<'_> {
         } = expr
         {
             if let Some(IdentifierType::Function(variants)) = self.lookup_identifier(name) {
-                let (FunctionVariant { ty: fn_ty, target }, tr) =
-                    self.select_function_variant(name, variants, &arg, info)?;
-                let expr = CheckedAst::Identifier {
-                    name: name.clone(),
-                    ty: Type::Function(Box::new(fn_ty.clone())),
-                    info: expr_info.clone(),
-                };
+                let (variant, tr) = self.select_function_variant(name, variants, &arg, info)?;
+                let expr = variant.reference(name, expr_info);
+                let fn_ty = variant.ty;
                 log::info!(
                     "Function call: {} : {} -> {} with argument {} : {}",
                     expr.print_expr(),
@@ -1155,7 +1158,7 @@ impl TypeChecker<'_> {
                     arg.pretty_print(),
                     arg.get_type().pretty_print_color()
                 );
-                return Ok(self.checked_call(expr, fn_ty, target, arg, tr, info));
+                return Ok(self.checked_call(expr, fn_ty, arg, tr, info));
             }
         }
 
@@ -1176,7 +1179,7 @@ impl TypeChecker<'_> {
                     arg.pretty_print(),
                     arg.get_type().pretty_print_color()
                 );
-                Ok(self.checked_call(expr, fn_ty, None, arg, tr, info))
+                Ok(self.checked_call(expr, fn_ty, arg, tr, info))
             } else {
                 Err(TypeError::new(
                     format!(
@@ -1321,9 +1324,7 @@ impl TypeChecker<'_> {
                     } = inner_ty.borrow();
 
                     let result = CheckedAst::FunctionCall {
-                        target: None,
                         expr: Box::new(CheckedAst::FunctionCall {
-                            target: None,
                             expr: Box::new(CheckedAst::Identifier {
                                 name: function_name.clone(),
                                 ty: Type::Function(Box::new(function_ty.clone())),
@@ -1432,7 +1433,6 @@ impl TypeChecker<'_> {
                         info,
                     )?;
                     let call = CheckedAst::FunctionCall {
-                        target: None,
                         ret_ty: function_ty.return_type.clone(),
                         expr: Box::new(CheckedAst::Identifier {
                             name: function_name.clone(),

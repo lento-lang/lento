@@ -52,9 +52,7 @@ mod tests {
 
     fn add(lhs: CheckedAst, rhs: CheckedAst) -> CheckedAst {
         CheckedAst::FunctionCall {
-            target: None,
             expr: Box::new(CheckedAst::FunctionCall {
-                target: None,
                 expr: Box::new(CheckedAst::Identifier {
                     name: "add".into(),
                     ty: std_types::NUM(),
@@ -162,7 +160,6 @@ mod tests {
     #[test]
     fn unit_function() {
         let ast = CheckedAst::FunctionCall {
-            target: None,
             expr: Box::new(fn_unit()),
             arg: Box::new(CheckedAst::Literal {
                 value: Value::Unit,

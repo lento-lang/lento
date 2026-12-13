@@ -23,7 +23,7 @@ pub struct Environment<'a> {
     pub name: Str,
     variables: HashMap<String, Value>,
     functions: HashMap<String, Function>, // Sort function values in a way that allows for fast lookup
-    natives: HashMap<NativeTarget, super::value::NativeHandler>,
+    natives: HashMap<NativeTarget, super::value::NativeFunction>,
     types: HashMap<String, Type>,
     parent: Option<&'a Environment<'a>>,
 }
@@ -64,7 +64,7 @@ impl<'a> Environment<'a> {
         for (name, function) in &self.functions {
             env.functions.insert(name.clone(), function.clone());
         }
-        env.natives.extend(&self.natives);
+        env.natives.extend(self.natives.clone());
         for (name, type_) in &self.types {
             env.types.insert(name.clone(), type_.clone());
         }
@@ -102,20 +102,19 @@ impl<'a> Environment<'a> {
             !self.variables.contains_key(name),
             "Variable {name} already exists"
         );
-        self.natives.insert(target, native.handler);
+        self.natives.insert(target, native.clone());
         self.functions
             .entry(name.into())
             .or_insert_with(|| function.clone());
     }
 
-    pub(crate) fn native_handler(
+    pub(crate) fn lookup_native(
         &self,
         target: NativeTarget,
-    ) -> Option<super::value::NativeHandler> {
+    ) -> Option<&super::value::NativeFunction> {
         self.natives
             .get(&target)
-            .copied()
-            .or_else(|| self.parent.and_then(|p| p.native_handler(target)))
+            .or_else(|| self.parent.and_then(|p| p.lookup_native(target)))
     }
 
     /// Get a value from the environment.
