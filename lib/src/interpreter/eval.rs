@@ -39,6 +39,20 @@ pub fn eval_exprs(exprs: &[CheckedAst], env: &mut Environment) -> InterpretResul
 pub fn eval_expr(ast: &CheckedAst, env: &mut Environment) -> InterpretResult {
     let result = match ast {
         CheckedAst::FunctionCall {
+            target: Some(target),
+            arg,
+            info,
+            ..
+        } => {
+            let handler = env.native_handler(*target).ok_or_else(|| {
+                RuntimeError::new(
+                    format!("Missing resolved native target for {}", ast.print_expr()),
+                    info.clone(),
+                )
+            })?;
+            handler(&mut vec![eval_expr(arg, env)?], info)?
+        }
+        CheckedAst::FunctionCall {
             expr: function,
             arg,
             ..
@@ -193,7 +207,12 @@ fn unwrap_native_call<'a, 'b>(
             Some(Function::Native(native)) => Some((native, args)),
             _ => None,
         },
-        CheckedAst::FunctionCall { expr, arg, .. } => {
+        CheckedAst::FunctionCall {
+            target: None,
+            expr,
+            arg,
+            ..
+        } => {
             // This argument will be applied before the other arguments
             args.insert(0, arg);
             // Recurse until we find a native function (if any)

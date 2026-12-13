@@ -15,6 +15,7 @@ use crate::{
     },
     stdlib::arithmetic,
     type_checker::{
+        checked_ast::NativeTarget,
         checker::TypeChecker,
         types::{std_types, GetType, Type, TypeTrait},
     },
@@ -30,10 +31,20 @@ pub struct Initializer {
     operators: Vec<Operator>,
     types: HashMap<String, Type>,
     constants: Vec<(Str, Value)>,
-    functions: Vec<(&'static str, Function)>,
+    functions: Vec<(NativeTarget, &'static str, Function)>,
 }
 
 impl Initializer {
+    fn register_native(&mut self, name: &'static str, function: Function) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        self.functions.push((
+            NativeTarget(NEXT.fetch_add(1, Ordering::Relaxed)),
+            name,
+            function,
+        ));
+    }
+
     pub fn init_lexer(&self, lexer: &mut Lexer<impl Read>) {
         log::trace!("Initializing lexer with {} operators", self.operators.len());
         for op in &self.operators {
@@ -73,9 +84,13 @@ impl Initializer {
         for (name, ty) in &self.types {
             type_checker.add_type(name, ty.clone());
         }
-        for (name, func) in &self.functions {
-            // TODO: Implement support for function overloading (multiple variations)
-            type_checker.add_function(name, func.get_fn_type().clone());
+        for (target, name, func) in &self.functions {
+            let unary = matches!(func, Function::Native(native) if native.params.len() == 1);
+            type_checker.add_registered_function(
+                name,
+                func.get_fn_type().clone(),
+                unary.then_some(*target),
+            );
         }
     }
 
@@ -96,18 +111,8 @@ impl Initializer {
                 );
             }
         }
-        for (name, func) in &self.functions {
-            if let Err(e) = env.add_value(
-                Str::String(name.to_string()),
-                Value::Function(Box::new(func.clone())),
-                &LineInfo::default(),
-            ) {
-                panic!(
-                    "Environment initialization failed when adding function {}: {}",
-                    name.to_string().yellow(),
-                    e.message()
-                );
-            }
+        for (target, name, func) in &self.functions {
+            env.register_native(*target, name, func);
         }
         for op in &self.operators {
             match &op.handler {
@@ -163,7 +168,7 @@ impl Initializer {
 //--------------------------------------------------------------------------------------//
 
 pub fn stdlib() -> Initializer {
-    Initializer {
+    let mut init = Initializer {
         operators: vec![
             Operator::new_runtime(
                 "add".into(),
@@ -303,16 +308,103 @@ pub fn stdlib() -> Initializer {
                 Value::Number(Number::FloatingPoint(FloatingPoint::Float64(f64::NAN))),
             ),
         ],
-        functions: vec![
-            ("add", arithmetic::add()),
-            ("sub", arithmetic::sub()),
-            ("mul", arithmetic::mul()),
-            ("div", arithmetic::div()),
-            ("eq", logical::eq()),
-            ("print", system::print()),
-            ("dbg", system::dbg()),
-            ("typeof", system::type_of()),
-            ("exit", system::exit()),
-        ],
+        functions: Vec::new(),
+    };
+    for (name, function) in [
+        ("add", arithmetic::add()),
+        ("sub", arithmetic::sub()),
+        ("mul", arithmetic::mul()),
+        ("div", arithmetic::div()),
+        ("eq", logical::eq()),
+        ("print", system::print()),
+        ("dbg", system::dbg()),
+        ("typeof", system::type_of()),
+        ("exit", system::exit()),
+    ] {
+        init.register_native(name, function);
+    }
+    init
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        interpreter::{env::global_env, eval::eval_expr},
+        parser::parser::from_str,
+        type_checker::checked_ast::{CheckedAst, CheckedParam},
+    };
+
+    #[test]
+    fn unary_native_variants_use_the_checked_target() {
+        for reverse in [false, true] {
+            let mut init = stdlib();
+            let mut variants = [
+                Function::new_native(
+                    "mark".into(),
+                    |_, _| Ok(Value::Boolean(true)),
+                    vec![CheckedParam::from_str("x", std_types::INT())],
+                    std_types::BOOL,
+                ),
+                Function::new_native(
+                    "mark".into(),
+                    |_, _| Ok(Value::Boolean(false)),
+                    vec![CheckedParam::from_str("x", std_types::STRING)],
+                    std_types::BOOL,
+                ),
+            ];
+            if reverse {
+                variants.reverse();
+            }
+            for variant in variants {
+                init.register_native("mark", variant);
+            }
+            let mut checker = TypeChecker::default();
+            init.init_type_checker(&mut checker);
+            let mut env = global_env();
+            init.init_environment(&mut env);
+            for (source, marker) in [("mark(1i32)", true), ("mark(\"text\")", false)] {
+                let mut parser = from_str(source);
+                init.init_parser(&mut parser);
+                let call = checker.check_expr(&parser.parse_one().unwrap()).unwrap();
+                assert!(matches!(
+                    call,
+                    CheckedAst::FunctionCall {
+                        target: Some(_),
+                        ..
+                    }
+                ));
+                let mut without_target = global_env();
+                without_target
+                    .add_value(
+                        "mark".into(),
+                        Value::Function(Box::new(system::dbg())),
+                        &LineInfo::default(),
+                    )
+                    .unwrap();
+                let error = eval_expr(&call, &mut without_target).unwrap_err();
+                assert!(error.message().contains("Missing resolved native target"));
+                assert_eq!(eval_expr(&call, &mut env).unwrap(), Value::Boolean(marker));
+            }
+        }
+    }
+    #[test]
+    fn lexical_callable_value_shadows_registered_native() {
+        let init = stdlib();
+        let mut checker = TypeChecker::default();
+        init.init_type_checker(&mut checker);
+        let mut env = global_env();
+        init.init_environment(&mut env);
+        let mut parser = from_str("{ let typeof = dbg; typeof(42) }");
+        init.init_parser(&mut parser);
+        let block = checker.check_expr(&parser.parse_one().unwrap()).unwrap();
+        let CheckedAst::Block { exprs, .. } = &block else {
+            panic!("expected block")
+        };
+        assert!(matches!(
+            exprs.last(),
+            Some(CheckedAst::FunctionCall { target: None, .. })
+        ));
+        assert_eq!(eval_expr(&block, &mut env).unwrap().pretty_print(), "42");
     }
 }

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use colorful::Colorful;
 
 use crate::{
-    type_checker::types::Type,
+    type_checker::{checked_ast::NativeTarget, types::Type},
     util::{
         error::{BaseErrorExt, LineInfo},
         failable::Failable,
@@ -23,6 +23,7 @@ pub struct Environment<'a> {
     pub name: Str,
     variables: HashMap<String, Value>,
     functions: HashMap<String, Function>, // Sort function values in a way that allows for fast lookup
+    natives: HashMap<NativeTarget, super::value::NativeHandler>,
     types: HashMap<String, Type>,
     parent: Option<&'a Environment<'a>>,
 }
@@ -33,6 +34,7 @@ impl<'a> Environment<'a> {
             name,
             variables: HashMap::new(),
             functions: HashMap::new(),
+            natives: HashMap::new(),
             types: HashMap::new(),
             parent: None,
         }
@@ -43,6 +45,7 @@ impl<'a> Environment<'a> {
             name,
             variables: HashMap::new(),
             functions: HashMap::new(),
+            natives: HashMap::new(),
             types: HashMap::new(),
             parent: Some(self),
         }
@@ -61,6 +64,7 @@ impl<'a> Environment<'a> {
         for (name, function) in &self.functions {
             env.functions.insert(name.clone(), function.clone());
         }
+        env.natives.extend(&self.natives);
         for (name, type_) in &self.types {
             env.types.insert(name.clone(), type_.clone());
         }
@@ -85,23 +89,34 @@ impl<'a> Environment<'a> {
             .or_else(|| self.parent.and_then(|p| p.lookup_function(name)))
     }
 
-    // pub fn add_function_variation(
-    //     &mut self,
-    //     name: &str,
-    //     variation: Function,
-    // ) -> Result<(), RuntimeError> {
-    //     if let Some(_existing) = self.functions.get_mut(name) {
-    //         // TODO: Allow for multiple variations of the same function
-    //         // TODO: with the same name but different parameter types
-    //         return Err(RuntimeError::new(format!(
-    //             "Function {} already exists",
-    //             name
-    //         )));
-    //     } else {
-    //         self.functions.insert(name.to_string(), variation);
-    //     }
-    //     Ok(())
-    // }
+    pub(crate) fn register_native(
+        &mut self,
+        target: NativeTarget,
+        name: &str,
+        function: &Function,
+    ) {
+        let Function::Native(native) = function else {
+            panic!("Expected native registration for {name}")
+        };
+        assert!(
+            !self.variables.contains_key(name),
+            "Variable {name} already exists"
+        );
+        self.natives.insert(target, native.handler);
+        self.functions
+            .entry(name.into())
+            .or_insert_with(|| function.clone());
+    }
+
+    pub(crate) fn native_handler(
+        &self,
+        target: NativeTarget,
+    ) -> Option<super::value::NativeHandler> {
+        self.natives
+            .get(&target)
+            .copied()
+            .or_else(|| self.parent.and_then(|p| p.native_handler(target)))
+    }
 
     /// Get a value from the environment.
     /// If the value is not found in the current environment, the parent environment is searched recursively.
