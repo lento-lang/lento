@@ -75,7 +75,7 @@ impl Initializer {
         }
         for (name, func) in &self.functions {
             let native = match func {
-                Function::Native(native) if native.params.len() == 1 => Some(native.clone()),
+                Function::Native(native) => Some(native.clone()),
                 _ => None,
             };
             type_checker.add_registered_function(name, func.get_fn_type().clone(), native);
@@ -391,6 +391,50 @@ mod tests {
         ));
         assert_eq!(eval_expr(&block, &mut env).unwrap().pretty_print(), "42");
     }
+    #[test]
+    fn later_argument_selects_the_native_variant() {
+        for reverse in [false, true] {
+            let mut init = stdlib();
+            let make = |second, handler| {
+                Function::new_native(
+                    "pick".into(),
+                    handler,
+                    vec![
+                        CheckedParam::from_str("first", std_types::INT()),
+                        CheckedParam::from_str("second", second),
+                    ],
+                    std_types::BOOL,
+                )
+            };
+            let mut variants = [
+                make(std_types::INT(), |_, _| Ok(Value::Boolean(true))),
+                make(std_types::STRING, |_, _| Ok(Value::Boolean(false))),
+            ];
+            if reverse {
+                variants.reverse();
+            }
+            init.functions
+                .extend(variants.map(|variant| ("pick", variant)));
+            let mut checker = TypeChecker::default();
+            init.init_type_checker(&mut checker);
+            let mut env = global_env();
+            init.init_environment(&mut env);
+            let mut check = |source: &str| {
+                let mut parser = from_str(source);
+                init.init_parser(&mut parser);
+                checker.check_expr(&parser.parse_one().unwrap())
+            };
+            for (source, expected) in [("pick(1i32, 2i32)", true), ("pick(1i32)(\"s\")", false)] {
+                assert_eq!(
+                    eval_expr(&check(source).unwrap(), &mut env).unwrap(),
+                    Value::Boolean(expected)
+                );
+            }
+            assert!(format!("{:?}", check("pick(1i32)").unwrap_err()).contains("Ambiguous call"));
+            assert!(format!("{:?}", check("pick(1i32, true)").unwrap_err()).contains("No variant"));
+        }
+    }
+
     #[test]
     fn returned_native_is_callable() {
         let init = stdlib();
