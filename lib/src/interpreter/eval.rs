@@ -38,17 +38,6 @@ pub fn eval_exprs(exprs: &[CheckedAst], env: &mut Environment) -> InterpretResul
 /// Interpret a type-checked AST node
 pub fn eval_expr(ast: &CheckedAst, env: &mut Environment) -> InterpretResult {
     let result = match ast {
-        CheckedAst::NativeFunction {
-            target, name, info, ..
-        } => {
-            let native = env.lookup_native(*target).ok_or_else(|| {
-                RuntimeError::new(
-                    format!("Missing resolved native target for {name}"),
-                    info.clone(),
-                )
-            })?;
-            Value::Function(Box::new(Function::Native(native.clone())))
-        }
         CheckedAst::FunctionCall {
             expr: function,
             arg,

@@ -1,11 +1,11 @@
 use super::{
-    checked_ast::{ArrayLenAst, CheckedAst, CheckedParam, NativeTarget, TypeAst},
+    checked_ast::{ArrayLenAst, CheckedAst, CheckedParam, TypeAst},
     types::{std_types, ArrayLen, FunctionType, GetType, Type, TypeJudgeResult, TypeTrait},
 };
 use crate::{
     interpreter::{
         number::{Number, UnsignedInteger},
-        value::{RecordKey, Value},
+        value::{Function, NativeFunction, RecordKey, Value},
     },
     parser::{
         ast::Ast,
@@ -84,22 +84,21 @@ pub type TypeCheckerResult<T> = Result<T, TypeErrorVariant>;
 #[derive(Debug, Clone)]
 struct FunctionVariant {
     ty: FunctionType,
-    target: Option<NativeTarget>,
+    native: Option<NativeFunction>,
 }
 
 impl FunctionVariant {
     fn reference(&self, name: &str, info: &LineInfo) -> CheckedAst {
-        let name = name.to_owned();
-        let info = info.clone();
-        let ty = Type::Function(Box::new(self.ty.clone()));
-        match self.target {
-            Some(target) => CheckedAst::NativeFunction {
-                name,
-                ty,
-                target,
-                info,
+        match &self.native {
+            Some(native) => CheckedAst::Literal {
+                value: Value::Function(Box::new(Function::Native(native.clone()))),
+                info: info.clone(),
             },
-            None => CheckedAst::Identifier { name, ty, info },
+            None => CheckedAst::Identifier {
+                name: name.to_owned(),
+                ty: Type::Function(Box::new(self.ty.clone())),
+                info: info.clone(),
+            },
         }
     }
 }
@@ -132,7 +131,7 @@ impl TypeEnv {
             .or_default()
             .push(FunctionVariant {
                 ty: variation,
-                target: None,
+                native: None,
             });
     }
 
@@ -216,13 +215,13 @@ impl TypeChecker<'_> {
         &mut self,
         name: &str,
         ty: FunctionType,
-        target: Option<NativeTarget>,
+        native: Option<NativeFunction>,
     ) {
         self.env
             .functions
             .entry(name.into())
             .or_default()
-            .push(FunctionVariant { ty, target });
+            .push(FunctionVariant { ty, native });
     }
 
     pub fn add_variable(&mut self, name: String, ty: Type) {
@@ -390,8 +389,7 @@ impl TypeChecker<'_> {
 
         let ret_ty = specialized_fn_ty.return_type.clone();
         let mut expr = expr;
-        if let CheckedAst::Identifier { ty, .. } | CheckedAst::NativeFunction { ty, .. } = &mut expr
-        {
+        if let CheckedAst::Identifier { ty, .. } = &mut expr {
             *ty = Type::Function(Box::new(specialized_fn_ty));
         }
 

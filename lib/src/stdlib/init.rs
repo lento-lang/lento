@@ -15,7 +15,6 @@ use crate::{
     },
     stdlib::arithmetic,
     type_checker::{
-        checked_ast::NativeTarget,
         checker::TypeChecker,
         types::{std_types, GetType, Type, TypeTrait},
     },
@@ -31,20 +30,10 @@ pub struct Initializer {
     operators: Vec<Operator>,
     types: HashMap<String, Type>,
     constants: Vec<(Str, Value)>,
-    functions: Vec<(NativeTarget, &'static str, Function)>,
+    functions: Vec<(&'static str, Function)>,
 }
 
 impl Initializer {
-    fn register_native(&mut self, name: &'static str, function: Function) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        self.functions.push((
-            NativeTarget(NEXT.fetch_add(1, Ordering::Relaxed)),
-            name,
-            function,
-        ));
-    }
-
     pub fn init_lexer(&self, lexer: &mut Lexer<impl Read>) {
         log::trace!("Initializing lexer with {} operators", self.operators.len());
         for op in &self.operators {
@@ -84,13 +73,12 @@ impl Initializer {
         for (name, ty) in &self.types {
             type_checker.add_type(name, ty.clone());
         }
-        for (target, name, func) in &self.functions {
-            let unary = matches!(func, Function::Native(native) if native.params.len() == 1);
-            type_checker.add_registered_function(
-                name,
-                func.get_fn_type().clone(),
-                unary.then_some(*target),
-            );
+        for (name, func) in &self.functions {
+            let native = match func {
+                Function::Native(native) if native.params.len() == 1 => Some(native.clone()),
+                _ => None,
+            };
+            type_checker.add_registered_function(name, func.get_fn_type().clone(), native);
         }
     }
 
@@ -111,8 +99,8 @@ impl Initializer {
                 );
             }
         }
-        for (target, name, func) in &self.functions {
-            env.register_native(*target, name, func);
+        for (name, func) in &self.functions {
+            env.register_native(name, func);
         }
         for op in &self.operators {
             match &op.handler {
@@ -168,7 +156,7 @@ impl Initializer {
 //--------------------------------------------------------------------------------------//
 
 pub fn stdlib() -> Initializer {
-    let mut init = Initializer {
+    Initializer {
         operators: vec![
             Operator::new_runtime(
                 "add".into(),
@@ -308,22 +296,18 @@ pub fn stdlib() -> Initializer {
                 Value::Number(Number::FloatingPoint(FloatingPoint::Float64(f64::NAN))),
             ),
         ],
-        functions: Vec::new(),
-    };
-    for (name, function) in [
-        ("add", arithmetic::add()),
-        ("sub", arithmetic::sub()),
-        ("mul", arithmetic::mul()),
-        ("div", arithmetic::div()),
-        ("eq", logical::eq()),
-        ("print", system::print()),
-        ("dbg", system::dbg()),
-        ("typeof", system::type_of()),
-        ("exit", system::exit()),
-    ] {
-        init.register_native(name, function);
+        functions: vec![
+            ("add", arithmetic::add()),
+            ("sub", arithmetic::sub()),
+            ("mul", arithmetic::mul()),
+            ("div", arithmetic::div()),
+            ("eq", logical::eq()),
+            ("print", system::print()),
+            ("dbg", system::dbg()),
+            ("typeof", system::type_of()),
+            ("exit", system::exit()),
+        ],
     }
-    init
 }
 
 #[cfg(test)]
@@ -357,7 +341,7 @@ mod tests {
                 variants.reverse();
             }
             for variant in variants {
-                init.register_native("mark", variant);
+                init.functions.push(("mark", variant));
             }
             let mut checker = TypeChecker::default();
             init.init_type_checker(&mut checker);
@@ -369,7 +353,7 @@ mod tests {
                 let call = checker.check_expr(&parser.parse_one().unwrap()).unwrap();
                 assert!(matches!(
                     &call,
-                    CheckedAst::FunctionCall { expr, .. } if matches!(expr.as_ref(), CheckedAst::NativeFunction { .. })
+                    CheckedAst::FunctionCall { expr, .. } if matches!(expr.as_ref(), CheckedAst::Literal { value: Value::Function(f), .. } if matches!(f.as_ref(), Function::Native(_)))
 
                 ));
                 let mut without_target = global_env();
@@ -380,8 +364,10 @@ mod tests {
                         &LineInfo::default(),
                     )
                     .unwrap();
-                let error = eval_expr(&call, &mut without_target).unwrap_err();
-                assert!(error.message().contains("Missing resolved native target"));
+                assert_eq!(
+                    eval_expr(&call, &mut without_target).unwrap(),
+                    Value::Boolean(marker)
+                );
                 assert_eq!(eval_expr(&call, &mut env).unwrap(), Value::Boolean(marker));
             }
         }
