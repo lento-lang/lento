@@ -87,7 +87,7 @@ impl Function {
         params: Vec<CheckedParam>,
         ret: Type,
     ) -> Self {
-        let mut params_iter = params.iter();
+        let mut params_iter = params.iter().rev();
         let mut fn_type = FunctionType::new(params_iter.next().unwrap().clone(), ret.clone());
         for param in params_iter {
             fn_type = FunctionType::new(param.clone(), Type::Function(Box::new(fn_type.clone())));

@@ -85,23 +85,17 @@ impl<'a> Environment<'a> {
             .or_else(|| self.parent.and_then(|p| p.lookup_function(name)))
     }
 
-    // pub fn add_function_variation(
-    //     &mut self,
-    //     name: &str,
-    //     variation: Function,
-    // ) -> Result<(), RuntimeError> {
-    //     if let Some(_existing) = self.functions.get_mut(name) {
-    //         // TODO: Allow for multiple variations of the same function
-    //         // TODO: with the same name but different parameter types
-    //         return Err(RuntimeError::new(format!(
-    //             "Function {} already exists",
-    //             name
-    //         )));
-    //     } else {
-    //         self.functions.insert(name.to_string(), variation);
-    //     }
-    //     Ok(())
-    // }
+    // TODO: Allow for multiple variations of the same function
+    // TODO: with the same name but different parameter types
+    pub(crate) fn register_native(&mut self, name: &str, function: &Function) {
+        assert!(
+            !self.variables.contains_key(name),
+            "Variable {name} already exists"
+        );
+        self.functions
+            .entry(name.into())
+            .or_insert_with(|| function.clone());
+    }
 
     /// Get a value from the environment.
     /// If the value is not found in the current environment, the parent environment is searched recursively.

@@ -75,7 +75,11 @@ impl Initializer {
         }
         for (name, func) in &self.functions {
             // TODO: Implement support for function overloading (multiple variations)
-            type_checker.add_function(name, func.get_fn_type().clone());
+            let native = match func {
+                Function::Native(native) => Some(native.clone()),
+                _ => None,
+            };
+            type_checker.add_registered_function(name, func.get_fn_type().clone(), native);
         }
     }
 
@@ -97,17 +101,7 @@ impl Initializer {
             }
         }
         for (name, func) in &self.functions {
-            if let Err(e) = env.add_value(
-                Str::String(name.to_string()),
-                Value::Function(Box::new(func.clone())),
-                &LineInfo::default(),
-            ) {
-                panic!(
-                    "Environment initialization failed when adding function {}: {}",
-                    name.to_string().yellow(),
-                    e.message()
-                );
-            }
+            env.register_native(name, func);
         }
         for op in &self.operators {
             match &op.handler {
@@ -314,5 +308,147 @@ pub fn stdlib() -> Initializer {
             ("typeof", system::type_of()),
             ("exit", system::exit()),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        interpreter::{env::global_env, eval::eval_expr},
+        parser::parser::from_str,
+        type_checker::checked_ast::{CheckedAst, CheckedParam},
+    };
+
+    #[test]
+    fn unary_native_variants_use_the_checked_target() {
+        for reverse in [false, true] {
+            let mut init = stdlib();
+            let mut variants = [
+                Function::new_native(
+                    "mark".into(),
+                    |_, _| Ok(Value::Boolean(true)),
+                    vec![CheckedParam::from_str("x", std_types::INT())],
+                    std_types::BOOL,
+                ),
+                Function::new_native(
+                    "mark".into(),
+                    |_, _| Ok(Value::Boolean(false)),
+                    vec![CheckedParam::from_str("x", std_types::STRING)],
+                    std_types::BOOL,
+                ),
+            ];
+            if reverse {
+                variants.reverse();
+            }
+            for variant in variants {
+                init.functions.push(("mark", variant));
+            }
+            let mut checker = TypeChecker::default();
+            init.init_type_checker(&mut checker);
+            let mut env = global_env();
+            init.init_environment(&mut env);
+            for (source, marker) in [("mark(1i32)", true), ("mark(\"text\")", false)] {
+                let mut parser = from_str(source);
+                init.init_parser(&mut parser);
+                let call = checker.check_expr(&parser.parse_one().unwrap()).unwrap();
+                assert!(matches!(
+                    &call,
+                    CheckedAst::FunctionCall { expr, .. } if matches!(expr.as_ref(), CheckedAst::Literal { value: Value::Function(f), .. } if matches!(f.as_ref(), Function::Native(_)))
+
+                ));
+                let mut without_target = global_env();
+                without_target
+                    .add_value(
+                        "mark".into(),
+                        Value::Function(Box::new(system::dbg())),
+                        &LineInfo::default(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    eval_expr(&call, &mut without_target).unwrap(),
+                    Value::Boolean(marker)
+                );
+                assert_eq!(eval_expr(&call, &mut env).unwrap(), Value::Boolean(marker));
+            }
+        }
+    }
+    #[test]
+    fn lexical_callable_value_shadows_registered_native() {
+        let init = stdlib();
+        let mut checker = TypeChecker::default();
+        init.init_type_checker(&mut checker);
+        let mut env = global_env();
+        init.init_environment(&mut env);
+        let mut parser = from_str("{ let typeof = dbg; typeof(42) }");
+        init.init_parser(&mut parser);
+        let block = checker.check_expr(&parser.parse_one().unwrap()).unwrap();
+        let CheckedAst::Block { exprs, .. } = &block else {
+            panic!("expected block")
+        };
+        assert!(matches!(
+            exprs.last(),
+            Some(CheckedAst::FunctionCall { expr, .. }) if matches!(expr.as_ref(), CheckedAst::Identifier { .. })
+        ));
+        assert_eq!(eval_expr(&block, &mut env).unwrap().pretty_print(), "42");
+    }
+    #[test]
+    fn later_argument_selects_the_native_variant() {
+        for reverse in [false, true] {
+            let mut init = stdlib();
+            let make = |second, handler| {
+                Function::new_native(
+                    "pick".into(),
+                    handler,
+                    vec![
+                        CheckedParam::from_str("first", std_types::INT()),
+                        CheckedParam::from_str("second", second),
+                    ],
+                    std_types::BOOL,
+                )
+            };
+            let mut variants = [
+                make(std_types::INT(), |_, _| Ok(Value::Boolean(true))),
+                make(std_types::STRING, |_, _| Ok(Value::Boolean(false))),
+            ];
+            if reverse {
+                variants.reverse();
+            }
+            init.functions
+                .extend(variants.map(|variant| ("pick", variant)));
+            let mut checker = TypeChecker::default();
+            init.init_type_checker(&mut checker);
+            let mut env = global_env();
+            init.init_environment(&mut env);
+            let mut check = |source: &str| {
+                let mut parser = from_str(source);
+                init.init_parser(&mut parser);
+                checker.check_expr(&parser.parse_one().unwrap())
+            };
+            for (source, expected) in [("pick(1i32, 2i32)", true), ("pick(1i32)(\"s\")", false)] {
+                assert_eq!(
+                    eval_expr(&check(source).unwrap(), &mut env).unwrap(),
+                    Value::Boolean(expected)
+                );
+            }
+            assert!(format!("{:?}", check("pick(1i32)").unwrap_err()).contains("Ambiguous call"));
+            assert!(format!("{:?}", check("pick(1i32, true)").unwrap_err()).contains("No variant"));
+        }
+    }
+
+    #[test]
+    fn returned_native_is_callable() {
+        let init = stdlib();
+        let mut checker = TypeChecker::default();
+        init.init_type_checker(&mut checker);
+        let mut env = global_env();
+        init.init_environment(&mut env);
+        let mut parser = from_str("dbg(typeof)(42)");
+        init.init_parser(&mut parser);
+        let call = checker.check_expr(&parser.parse_one().unwrap()).unwrap();
+        assert_eq!(
+            eval_expr(&call, &mut env).unwrap(),
+            Value::Type(std_types::UINT8)
+        );
     }
 }

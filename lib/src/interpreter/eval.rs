@@ -1,7 +1,4 @@
-use std::borrow::Borrow;
-
 use crate::{
-    interpreter::value::NativeFunction,
     parser::pattern::BindPattern,
     type_checker::{
         checked_ast::CheckedAst,
@@ -124,83 +121,52 @@ fn eval_call(
     env: &mut Environment,
     info: &LineInfo,
 ) -> InterpretResult {
-    // First try to unwrap any native function call
-    if let Some((native, args)) = unwrap_native_call(function, vec![arg], env) {
-        // We only allow fully-applied native functions
-        if args.len() != native.params.len() {
-            log::error!(
-                "Expected {} arguments, found {} when calling native function {}",
-                native.params.len(),
-                args.len(),
-                native.name.clone()
-            );
-            unreachable!("This should have been checked by the type checker");
-        }
-        // Extract the handler from the native function,
-        // so that the lifetime of the `native` ref is
-        // dropped before we use `env` again to evaluate
-        // the arguments.
-        let handler = native.handler;
-        let mut args = args
-            .iter()
-            .map(|arg| eval_expr(arg, env))
-            .collect::<Result<Vec<Value>, _>>()?;
-        // Invoke the native function
-        return handler(&mut args, info);
-    }
-
     // TODO: Implement support for function overloading (multiple variations)
-
-    let function = eval_expr(function, env)?;
-    let Value::Function(function) = function else {
-        unreachable!("This should have been checked by the type checker");
-    };
-
-    // Evaluate the function body or invoke the native handler
-    match function.borrow() {
-        Function::User(UserFunction { body, param, .. }) => {
-            let arg = eval_expr(arg, env)?;
-            let mut closure = env.new_child(Str::Str("<closure>"));
-            // Bind the argument to the parameter of the function variation
-            let BindPattern::Variable { name, info } = &param.pattern else {
-                unreachable!("Other bind patterns are not supported yet");
-            };
-            closure.add_value(Str::String(name.clone()), arg.clone(), info)?;
-            eval_expr(body, &mut closure)
-        }
-        Function::Native { .. } => {
-            unreachable!("Native functions must not reach this!!!");
-        }
+    // Curried calls nest to the left: f(a)(b) applies a before b.
+    let mut callee = function;
+    let mut args = vec![(arg, info)];
+    while let CheckedAst::FunctionCall {
+        expr, arg, info, ..
+    } = callee
+    {
+        args.push((arg, info));
+        callee = expr;
     }
-}
-
-/// Unwrap a native function call
-/// Returns a tuple of the native function and the arguments
-/// If the expression is not a native function, return None
-///
-/// ## Memory
-/// This function is recursive and will consume stack memory
-/// proportional to the depth of the function call.
-/// However it will *not* consume any heap memory due to the
-/// use of references.
-fn unwrap_native_call<'a, 'b>(
-    expr: &'b CheckedAst,
-    mut args: Vec<&'b CheckedAst>,
-    env: &'a mut Environment,
-) -> Option<(&'a NativeFunction, Vec<&'b CheckedAst>)> {
-    match expr {
-        CheckedAst::Identifier { name, .. } => match env.lookup_function(name) {
-            Some(Function::Native(native)) => Some((native, args)),
-            _ => None,
-        },
-        CheckedAst::FunctionCall { expr, arg, .. } => {
-            // This argument will be applied before the other arguments
-            args.insert(0, arg);
-            // Recurse until we find a native function (if any)
-            unwrap_native_call(expr, args, env)
-        }
-        _ => None,
+    let mut value = eval_expr(callee, env)?;
+    while let Some((arg, call_info)) = args.pop() {
+        let Value::Function(function) = value else {
+            unreachable!("This should have been checked by the type checker");
+        };
+        value = match *function {
+            Function::Native(native) => {
+                let arity = native.params.len();
+                if arity == 0 || arity > args.len() + 1 {
+                    return Err(RuntimeError::new(
+                        format!("Expected {arity} arguments for {}", native.name),
+                        call_info.clone(),
+                    ));
+                }
+                let mut values = vec![eval_expr(arg, env)?];
+                let mut invocation_info = call_info;
+                for _ in 1..arity {
+                    let (next, next_info) = args.pop().unwrap();
+                    values.push(eval_expr(next, env)?);
+                    invocation_info = next_info;
+                }
+                (native.handler)(&mut values, invocation_info)?
+            }
+            Function::User(UserFunction { body, param, .. }) => {
+                let value = eval_expr(arg, env)?;
+                let mut closure = env.new_child(Str::Str("<closure>"));
+                let BindPattern::Variable { name, info } = &param.pattern else {
+                    unreachable!("Other bind patterns are not supported yet");
+                };
+                closure.add_value(Str::String(name.clone()), value, info)?;
+                eval_expr(&body, &mut closure)?
+            }
+        };
     }
+    Ok(value)
 }
 
 /// Assume `elems` are a non-empty vector

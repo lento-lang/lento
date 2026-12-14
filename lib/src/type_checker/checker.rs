@@ -5,7 +5,7 @@ use super::{
 use crate::{
     interpreter::{
         number::{Number, UnsignedInteger},
-        value::{RecordKey, Value},
+        value::{Function, NativeFunction, RecordKey, Value},
     },
     parser::{
         ast::Ast,
@@ -81,6 +81,28 @@ impl From<ParseError> for TypeErrorVariant {
 // The result of the type checker stage
 pub type TypeCheckerResult<T> = Result<T, TypeErrorVariant>;
 
+#[derive(Debug, Clone)]
+struct FunctionVariant {
+    ty: FunctionType,
+    native: Option<NativeFunction>,
+}
+
+impl FunctionVariant {
+    fn reference(&self, name: &str, info: &LineInfo) -> CheckedAst {
+        match &self.native {
+            Some(native) => CheckedAst::Literal {
+                value: Value::Function(Box::new(Function::Native(native.clone()))),
+                info: info.clone(),
+            },
+            None => CheckedAst::Identifier {
+                name: name.to_owned(),
+                ty: Type::Function(Box::new(self.ty.clone())),
+                info: info.clone(),
+            },
+        }
+    }
+}
+
 /// The type environment contains all the types and functions in the program.
 /// It is used to check the types of expressions and functions.
 #[derive(Debug, Default, Clone)]
@@ -89,7 +111,7 @@ struct TypeEnv {
     variables: HashMap<String, Type>,
 
     // The function environment
-    functions: HashMap<String, Vec<FunctionType>>,
+    functions: HashMap<String, Vec<FunctionVariant>>,
 
     // The type environment
     types: HashMap<String, Type>,
@@ -104,10 +126,16 @@ struct TypeEnv {
 impl TypeEnv {
     // Add a function to the type environment
     pub fn add_function(&mut self, name: String, variation: FunctionType) {
-        self.functions.entry(name).or_default().push(variation);
+        self.functions
+            .entry(name)
+            .or_default()
+            .push(FunctionVariant {
+                ty: variation,
+                native: None,
+            });
     }
 
-    pub fn lookup_function(&self, name: &str) -> Option<&[FunctionType]> {
+    pub fn lookup_function(&self, name: &str) -> Option<&[FunctionVariant]> {
         self.functions.get(name).map(Vec::as_ref)
     }
 
@@ -149,7 +177,7 @@ impl TypeEnv {
 enum IdentifierType<'a> {
     Variable(&'a Type),
     Type(&'a Type),
-    Function(&'a [FunctionType]),
+    Function(&'a [FunctionVariant]),
 }
 
 /// The type checker is used to check the types of expressions and functions.
@@ -183,6 +211,19 @@ impl TypeChecker<'_> {
         self.env.add_function(name.to_string(), variation);
     }
 
+    pub(crate) fn add_registered_function(
+        &mut self,
+        name: &str,
+        ty: FunctionType,
+        native: Option<NativeFunction>,
+    ) {
+        self.env
+            .functions
+            .entry(name.into())
+            .or_default()
+            .push(FunctionVariant { ty, native });
+    }
+
     pub fn add_variable(&mut self, name: String, ty: Type) {
         self.env.add_variable(name, ty);
     }
@@ -194,16 +235,10 @@ impl TypeChecker<'_> {
         }
     }
 
-    fn lookup_function(&self, name: &str) -> Option<&[FunctionType]> {
+    fn lookup_function(&self, name: &str) -> Option<&[FunctionVariant]> {
         self.env
             .lookup_function(name)
             .or_else(|| self.parent.and_then(|p| p.lookup_function(name)))
-    }
-
-    fn lookup_variable(&self, name: &str) -> Option<&Type> {
-        self.env
-            .lookup_variable(name)
-            .or_else(|| self.parent.and_then(|p| p.lookup_variable(name)))
     }
 
     fn lookup_type(&self, name: &str) -> Option<&Type> {
@@ -219,14 +254,9 @@ impl TypeChecker<'_> {
     }
 
     fn lookup_identifier(&self, name: &str) -> Option<IdentifierType<'_>> {
-        Some(if let Some(ty) = self.lookup_type(name) {
-            IdentifierType::Type(ty)
-        } else if let Some(variants) = self.lookup_function(name) {
-            IdentifierType::Function(variants)
-        } else if let Some(ty) = self.lookup_variable(name) {
-            IdentifierType::Variable(ty)
-        } else {
-            return None;
+        self.lookup_local_identifier(name).or_else(|| {
+            self.parent
+                .and_then(|parent| parent.lookup_identifier(name))
         })
     }
 
@@ -267,64 +297,101 @@ impl TypeChecker<'_> {
         operator
     }
 
-    fn select_function_variant(
+    fn select_function_variant<'a>(
         &self,
         name: &str,
-        variants: &[FunctionType],
-        arg: &CheckedAst,
-        info: &LineInfo,
-    ) -> TypeCheckerResult<(FunctionType, TypeJudgeResult)> {
-        let mut closest_match = None;
-        let mut matches = Vec::new();
-        for variant in variants {
-            let tr = arg.get_type().subtype(&variant.param.ty);
-            if tr.success {
-                matches.push((variant, tr));
-            }
-            closest_match = Some(variant);
-        }
-        if let Some((variant, tr)) = matches.iter().find(|(candidate, _)| {
-            matches.iter().all(|(other, _)| {
-                candidate.param.ty.subtype(&other.param.ty).success
-                    || !other.param.ty.subtype(&candidate.param.ty).success
-            })
-        }) {
-            return Ok(((*variant).clone(), tr.clone()));
+        variants: &'a [FunctionVariant],
+        args: &[(CheckedAst, &LineInfo)],
+    ) -> TypeCheckerResult<&'a FunctionVariant> {
+        if let [only] = variants {
+            // Ordinary application validates each argument of an unambiguous function.
+            return Ok(only);
         }
 
-        let mut err = TypeError::new(
-            format!(
-                "No variant of {} accepts {}",
-                name.yellow(),
-                arg.get_type().pretty_print_color()
-            ),
-            info.clone(),
-        )
-        .with_label(
-            format!("This is of type {}", arg.get_type().pretty_print_color()),
-            arg.info().clone(),
-        );
-        if let Some(closest_match) = closest_match {
-            err = err.with_hint(format!(
-                "Closest variant expects {}",
-                closest_match.param.ty.pretty_print_color()
-            ));
+        struct Candidate<'a> {
+            variant: &'a FunctionVariant,
+            remaining: Type,
+            domains: Vec<Type>,
         }
-        Err(err.into())
+
+        let mut candidates: Vec<_> = variants
+            .iter()
+            .map(|variant| Candidate {
+                variant,
+                remaining: Type::Function(Box::new(variant.ty.clone())),
+                domains: Vec::new(),
+            })
+            .collect();
+
+        for (arg, _) in args {
+            candidates.retain_mut(|candidate| {
+                let Type::Function(signature) = &candidate.remaining else {
+                    return false;
+                };
+                let matched = arg.get_type().subtype(&signature.param.ty);
+                if !matched.success {
+                    return false;
+                }
+                candidate.domains.push(signature.param.ty.clone());
+                candidate.remaining = signature
+                    .return_type
+                    .specialize(&matched.judgements, &mut false);
+                true
+            });
+            if candidates.is_empty() {
+                return Err(TypeError::new(
+                    format!(
+                        "No variant of {} accepts {} at this argument",
+                        name,
+                        arg.get_type().pretty_print_color()
+                    ),
+                    arg.info().clone(),
+                )
+                .into());
+            }
+        }
+
+        if let [only] = candidates.as_slice() {
+            return Ok(only.variant);
+        }
+        // Rank complete matches across every supplied argument. A later
+        // argument can rule out a variant even when its prefix is narrower.
+        if candidates
+            .iter()
+            .all(|candidate| !matches!(candidate.remaining, Type::Function(_)))
+        {
+            let mut best = candidates.iter().filter(|candidate| {
+                candidates.iter().all(|other| {
+                    candidate
+                        .domains
+                        .iter()
+                        .zip(&other.domains)
+                        .all(|(a, b)| a.subtype(b).success)
+                })
+            });
+            if let (Some(winner), None) = (best.next(), best.next()) {
+                return Ok(winner.variant);
+            }
+        }
+        Err(TypeError::new(
+            format!("Ambiguous call to {name}: multiple variants accept the supplied arguments"),
+            (*args.last().unwrap().1).clone(),
+        )
+        .into())
     }
 
     fn select_operator_handler_variant(
         &self,
         name: &str,
-        variants: &[FunctionType],
+        variants: &[FunctionVariant],
         signature: &crate::parser::op::OpSignature,
         info: &LineInfo,
     ) -> TypeCheckerResult<FunctionType> {
         let expected = signature.function_type();
         variants
             .iter()
-            .find(|variant| variant.equals(&expected).success)
-            .cloned()
+            .find(|variant| variant.ty.equals(&expected).success)
+            .map(|variant| variant.ty.clone())
             .ok_or_else(|| {
                 TypeError::new(
                     format!(
@@ -358,14 +425,10 @@ impl TypeChecker<'_> {
         }
 
         let ret_ty = specialized_fn_ty.return_type.clone();
-        let expr = match expr {
-            CheckedAst::Identifier { name, info, .. } => CheckedAst::Identifier {
-                name,
-                ty: Type::Function(Box::new(specialized_fn_ty)),
-                info,
-            },
-            expr => expr,
-        };
+        let mut expr = expr;
+        if let CheckedAst::Identifier { ty, .. } = &mut expr {
+            *ty = Type::Function(Box::new(specialized_fn_ty));
+        }
 
         CheckedAst::FunctionCall {
             ret_ty,
@@ -999,12 +1062,7 @@ impl TypeChecker<'_> {
             // This is a very temporary solution...
             Some(IdentifierType::Function(variants)) => {
                 if variants.len() == 1 {
-                    let variant = &variants[0];
-                    CheckedAst::Identifier {
-                        name: name.to_string(),
-                        ty: Type::Function(Box::new(variant.clone())),
-                        info: info.clone(),
-                    }
+                    variants[0].reference(name, info)
                 } else if variants.is_empty() {
                     return Err(TypeError::new(
                         format!("Function {} has no variants", name.yellow()),
@@ -1120,32 +1178,39 @@ impl TypeChecker<'_> {
         // TODO: Add support for multiple function variants.
         // TODO: This job should be done in the type checker so that the interpreter can just call the function.
         // TODO: Go through the expression and check if the type is a function.
-        let arg = self.check_expr(arg)?;
-        if let Ast::Identifier {
-            name,
-            info: expr_info,
-        } = expr
-        {
-            if let Some(IdentifierType::Function(variants)) = self.lookup_identifier(name) {
-                let (fn_ty, tr) = self.select_function_variant(name, variants, &arg, info)?;
-                let expr = CheckedAst::Identifier {
-                    name: name.clone(),
-                    ty: Type::Function(Box::new(fn_ty.clone())),
-                    info: expr_info.clone(),
-                };
-                log::info!(
-                    "Function call: {} : {} -> {} with argument {} : {}",
-                    expr.print_expr(),
-                    fn_ty.param.ty.pretty_print_color(),
-                    fn_ty.return_type.pretty_print_color(),
-                    arg.pretty_print(),
-                    arg.get_type().pretty_print_color()
-                );
-                return Ok(self.checked_call(expr, fn_ty, arg, tr, info));
-            }
+        let mut head = expr;
+        let mut applications = vec![(arg, info)];
+        while let Ast::FunctionCall { expr, arg, info } = head {
+            applications.push((arg, info));
+            head = expr;
         }
+        applications.reverse();
+        let args = applications
+            .into_iter()
+            .map(|(arg, info)| Ok((self.check_expr(arg)?, info)))
+            .collect::<TypeCheckerResult<Vec<_>>>()?;
+        let mut callee = if let Ast::Identifier { name, info } = head {
+            match self.lookup_identifier(name) {
+                Some(IdentifierType::Function(variants)) => self
+                    .select_function_variant(name, variants, &args)?
+                    .reference(name, info),
+                _ => self.check_expr(head)?,
+            }
+        } else {
+            self.check_expr(head)?
+        };
+        for (arg, info) in args {
+            callee = self.apply_checked(callee, arg, info)?;
+        }
+        Ok(callee)
+    }
 
-        let expr = self.check_expr(expr)?;
+    fn apply_checked(
+        &self,
+        expr: CheckedAst,
+        arg: CheckedAst,
+        info: &LineInfo,
+    ) -> TypeCheckerResult<CheckedAst> {
         if let Type::Function(fn_ty) = expr.get_type() {
             let fn_ty = fn_ty.as_ref().clone();
             let FunctionType {
