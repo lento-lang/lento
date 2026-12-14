@@ -74,6 +74,7 @@ impl Initializer {
             type_checker.add_type(name, ty.clone());
         }
         for (name, func) in &self.functions {
+            // TODO: Implement support for function overloading (multiple variations)
             let native = match func {
                 Function::Native(native) => Some(native.clone()),
                 _ => None,

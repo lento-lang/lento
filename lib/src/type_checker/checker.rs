@@ -1175,6 +1175,9 @@ impl TypeChecker<'_> {
         arg: &Ast,
         info: &LineInfo,
     ) -> TypeCheckerResult<CheckedAst> {
+        // TODO: Add support for multiple function variants.
+        // TODO: This job should be done in the type checker so that the interpreter can just call the function.
+        // TODO: Go through the expression and check if the type is a function.
         let mut head = expr;
         let mut applications = vec![(arg, info)];
         while let Ast::FunctionCall { expr, arg, info } = head {

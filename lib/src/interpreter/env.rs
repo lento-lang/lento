@@ -85,6 +85,8 @@ impl<'a> Environment<'a> {
             .or_else(|| self.parent.and_then(|p| p.lookup_function(name)))
     }
 
+    // TODO: Allow for multiple variations of the same function
+    // TODO: with the same name but different parameter types
     pub(crate) fn register_native(&mut self, name: &str, function: &Function) {
         assert!(
             !self.variables.contains_key(name),

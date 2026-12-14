@@ -121,6 +121,7 @@ fn eval_call(
     env: &mut Environment,
     info: &LineInfo,
 ) -> InterpretResult {
+    // TODO: Implement support for function overloading (multiple variations)
     // Curried calls nest to the left: f(a)(b) applies a before b.
     let mut callee = function;
     let mut args = vec![(arg, info)];
